@@ -1,0 +1,15 @@
+# Raw and processed data files (too large for GitHub; re-download via src/00_download_data.py)
+data/raw/
+data/processed/*.parquet
+
+# Python environments & caches
+.venv/
+venv/
+__pycache__/
+*.pyc
+*.pyo
+.ipynb_checkpoints/
+
+# OS files
+.DS_Store
+Thumbs.db
