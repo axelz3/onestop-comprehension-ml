@@ -123,8 +123,24 @@ def run_tabular_gpu_experiments(has_cuda: bool) -> tuple[list[dict], list[dict]]
     except ImportError:
         print("XGBoost not installed (pip install xgboost). Skipping XGBoost.")
 
+    lgbm_device = "cpu"
     try:
         from lightgbm import LGBMClassifier
+
+        # Try CUDA/GPU first if an NVIDIA GPU is available, falling back to CPU
+        # if the installed LightGBM wheel was not compiled with GPU/CUDA support.
+        if has_cuda:
+            rng_probe = np.random.default_rng(0)
+            X_probe = rng_probe.normal(size=(40, 4))
+            y_probe = np.array([0, 1] * 20)
+            for cand in ("cuda", "gpu"):
+                try:
+                    probe = LGBMClassifier(n_estimators=2, device=cand, verbose=-1)
+                    probe.fit(X_probe, y_probe)
+                    lgbm_device = cand
+                    break
+                except Exception:
+                    pass
 
         models["LightGBM"] = (
             Pipeline([
@@ -136,8 +152,9 @@ def run_tabular_gpu_experiments(has_cuda: bool) -> tuple[list[dict], list[dict]]
                     subsample_freq=1,
                     colsample_bytree=0.8,
                     class_weight="balanced",
+                    device=lgbm_device,
                     random_state=RANDOM_STATE,
-                    n_jobs=-1,
+                    n_jobs=1 if lgbm_device != "cpu" else -1,
                     verbose=-1,
                 )),
             ]),
@@ -148,7 +165,7 @@ def run_tabular_gpu_experiments(has_cuda: bool) -> tuple[list[dict], list[dict]]
                 "clf__reg_lambda": [1.0, 5.0],
             },
         )
-        print("LightGBM enabled (multi-core CPU).")
+        print(f"LightGBM enabled (device={lgbm_device}).")
     except ImportError:
         print("LightGBM not installed (pip install lightgbm). Skipping LightGBM.")
 
@@ -185,7 +202,10 @@ def run_tabular_gpu_experiments(has_cuda: bool) -> tuple[list[dict], list[dict]]
                 if m_name == "XGBoost":
                     pipe.set_params(clf__scale_pos_weight=float((y[tr] == 0).sum() / (y[tr] == 1).sum()))
                 inner_cv = StratifiedGroupKFold(n_splits=N_INNER_FOLDS)
-                gs_jobs = 1 if (m_name == "XGBoost" and has_cuda) else -1
+                use_gpu = has_cuda and (
+                    m_name == "XGBoost" or (m_name == "LightGBM" and lgbm_device != "cpu")
+                )
+                gs_jobs = 1 if use_gpu else -1
                 gs = GridSearchCV(
                     pipe, grid, scoring="roc_auc", cv=inner_cv, n_jobs=gs_jobs, refit=True
                 )
@@ -281,7 +301,10 @@ def run_tabular_gpu_experiments(has_cuda: bool) -> tuple[list[dict], list[dict]]
                 if m_name == "XGBoost":
                     pipe.set_params(clf__scale_pos_weight=float((y[tr_idx] == 0).sum() / (y[tr_idx] == 1).sum()))
                 inner_cv = StratifiedGroupKFold(n_splits=N_INNER_FOLDS)
-                gs_jobs = 1 if (m_name == "XGBoost" and has_cuda) else -1
+                use_gpu = has_cuda and (
+                    m_name == "XGBoost" or (m_name == "LightGBM" and lgbm_device != "cpu")
+                )
+                gs_jobs = 1 if use_gpu else -1
                 gs = GridSearchCV(pipe, grid, scoring="roc_auc", cv=inner_cv, n_jobs=gs_jobs, refit=True)
                 gs.fit(X[tr_idx], y[tr_idx], groups=p_groups[tr_idx])
                 best = gs.best_estimator_
