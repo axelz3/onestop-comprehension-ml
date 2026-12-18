@@ -1,0 +1,16 @@
+# Core data & ML stack
+pandas>=2.0
+numpy>=1.24
+scikit-learn>=1.4
+scipy>=1.11
+pyarrow>=14.0
+matplotlib>=3.8
+seaborn>=0.13
+shap>=0.44
+
+# Fast GPU/multi-core tabular boosting
+xgboost>=2.0
+lightgbm>=4.0
+
+# PyTorch (install with CUDA on your NVIDIA PC BEFORE or AFTER this file):
+#   pip install torch --index-url https://download.pytorch.org/whl/cu124
