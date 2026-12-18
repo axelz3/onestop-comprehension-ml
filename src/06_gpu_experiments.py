@@ -9,9 +9,10 @@ so all metrics are directly comparable.
 Usage (on NVIDIA GPU machine):
     python src/06_gpu_experiments.py
 Optional flags:
-    --skip-tabular      Skip XGBoost/LightGBM + crossed split
-    --skip-sequence     Skip PyTorch 1D-CNN and BiGRU sequence models
-    --epochs 30         Max epochs for PyTorch models (early stopping enabled)
+    --skip-tabular       Skip tabular boosting + crossed split
+    --skip-sequence      Skip PyTorch 1D-CNN and BiGRU sequence models
+    --include-cpu-lgbm   Run LightGBM even if only CPU wheel is installed
+    --epochs 30          Max epochs for PyTorch models (early stopping enabled)
 """
 from __future__ import annotations
 
@@ -84,7 +85,7 @@ def cluster_bootstrap_diff(
 # =============================================================================
 # PART A: Upgraded Tabular Boosting (XGBoost GPU + LightGBM) + Crossed Split
 # =============================================================================
-def run_tabular_gpu_experiments(has_cuda: bool) -> tuple[list[dict], list[dict]]:
+def run_tabular_gpu_experiments(has_cuda: bool, include_cpu_lgbm: bool = False) -> tuple[list[dict], list[dict]]:
     data_path = TABULAR_FULL_PATH if TABULAR_FULL_PATH.exists() else TABULAR_BASE_PATH
     df = pd.read_parquet(data_path)
     fg_map = json.loads(GROUPS_PATH.read_text(encoding="utf-8"))
@@ -98,6 +99,10 @@ def run_tabular_gpu_experiments(has_cuda: bool) -> tuple[list[dict], list[dict]]
         from xgboost import XGBClassifier
 
         xgb_device = "cuda" if has_cuda else "cpu"
+        # Compute scale_pos_weight dynamically inside CV via sample_weight or fixed ratio?
+        # Here we compute fold-exact scale_pos_weight via a thin wrapper? Simpler:
+        # positive class is majority (81%), negative is minority (19%), so scale_pos_weight = n_neg / n_pos (~0.232)
+        # balances both classes so p=0.5 aligns with Balanced Accuracy!
         models["XGBoost"] = (
             Pipeline([
                 ("imp", SimpleImputer(strategy="median")),
@@ -123,6 +128,31 @@ def run_tabular_gpu_experiments(has_cuda: bool) -> tuple[list[dict], list[dict]]
     except ImportError:
         print("XGBoost not installed (pip install xgboost). Skipping XGBoost.")
 
+    try:
+        from catboost import CatBoostClassifier
+
+        cb_task = "GPU" if has_cuda else "CPU"
+        models["CatBoost"] = (
+            Pipeline([
+                ("imp", SimpleImputer(strategy="median")),
+                ("clf", CatBoostClassifier(
+                    iterations=300,
+                    learning_rate=0.04,
+                    auto_class_weights="Balanced",
+                    task_type=cb_task,
+                    random_seed=RANDOM_STATE,
+                    verbose=0,
+                )),
+            ]),
+            {
+                "clf__depth": [4, 6],
+                "clf__l2_leaf_reg": [3.0, 10.0],
+            },
+        )
+        print(f"CatBoost enabled (task_type={cb_task}).")
+    except ImportError:
+        print("CatBoost not installed (pip install catboost). Skipping CatBoost.")
+
     lgbm_device = "cpu"
     try:
         from lightgbm import LGBMClassifier
@@ -142,30 +172,36 @@ def run_tabular_gpu_experiments(has_cuda: bool) -> tuple[list[dict], list[dict]]
                 except Exception:
                     pass
 
-        models["LightGBM"] = (
-            Pipeline([
-                ("imp", SimpleImputer(strategy="median")),
-                ("clf", LGBMClassifier(
-                    n_estimators=220,
-                    learning_rate=0.03,
-                    subsample=0.8,
-                    subsample_freq=1,
-                    colsample_bytree=0.8,
-                    class_weight="balanced",
-                    device=lgbm_device,
-                    random_state=RANDOM_STATE,
-                    n_jobs=1 if lgbm_device != "cpu" else -1,
-                    verbose=-1,
-                )),
-            ]),
-            {
-                "clf__max_depth": [3, 5],
-                "clf__num_leaves": [7, 15],
-                "clf__min_child_samples": [30, 60],
-                "clf__reg_lambda": [1.0, 5.0],
-            },
-        )
-        print(f"LightGBM enabled (device={lgbm_device}).")
+        if has_cuda and lgbm_device == "cpu" and not include_cpu_lgbm:
+            print(
+                "LightGBM wheel is CPU-only (skipping to keep run on GPU; "
+                "pass --include-cpu-lgbm to run it on CPU)."
+            )
+        else:
+            models["LightGBM"] = (
+                Pipeline([
+                    ("imp", SimpleImputer(strategy="median")),
+                    ("clf", LGBMClassifier(
+                        n_estimators=220,
+                        learning_rate=0.03,
+                        subsample=0.8,
+                        subsample_freq=1,
+                        colsample_bytree=0.8,
+                        class_weight="balanced",
+                        device=lgbm_device,
+                        random_state=RANDOM_STATE,
+                        n_jobs=1 if lgbm_device != "cpu" else -1,
+                        verbose=-1,
+                    )),
+                ]),
+                {
+                    "clf__max_depth": [3, 5],
+                    "clf__num_leaves": [7, 15],
+                    "clf__min_child_samples": [30, 60],
+                    "clf__reg_lambda": [1.0, 5.0],
+                },
+            )
+            print(f"LightGBM enabled (device={lgbm_device}).")
     except ImportError:
         print("LightGBM not installed (pip install lightgbm). Skipping LightGBM.")
 
@@ -202,8 +238,11 @@ def run_tabular_gpu_experiments(has_cuda: bool) -> tuple[list[dict], list[dict]]
                 if m_name == "XGBoost":
                     pipe.set_params(clf__scale_pos_weight=float((y[tr] == 0).sum() / (y[tr] == 1).sum()))
                 inner_cv = StratifiedGroupKFold(n_splits=N_INNER_FOLDS)
+                # Use n_jobs=1 for GridSearchCV when XGBoost runs on CUDA to avoid GPU contention
+                # Use n_jobs=1 for GridSearchCV when a model runs on GPU to avoid contention
                 use_gpu = has_cuda and (
-                    m_name == "XGBoost" or (m_name == "LightGBM" and lgbm_device != "cpu")
+                    m_name in ("XGBoost", "CatBoost")
+                    or (m_name == "LightGBM" and lgbm_device != "cpu")
                 )
                 gs_jobs = 1 if use_gpu else -1
                 gs = GridSearchCV(
@@ -239,6 +278,7 @@ def run_tabular_gpu_experiments(has_cuda: bool) -> tuple[list[dict], list[dict]]
                 flush=True,
             )
 
+    # Bootstrap contrasts
     contrasts_out: list[dict] = []
     contrast_pairs = [
         ("H2_early_vs_RT", "A_reading_time", "A_plus_B1"),
@@ -272,6 +312,7 @@ def run_tabular_gpu_experiments(has_cuda: bool) -> tuple[list[dict], list[dict]]
                 flush=True,
             )
 
+    # PART A3: Crossed Double-Unseen Evaluation (Simultaneously Unseen Readers AND Unseen Articles)
     print("\n=== PART A3: Crossed Double-Unseen Splits (5x Unseen Readers AND Unseen Articles) ===")
     p_splitter = GroupShuffleSplit(n_splits=5, test_size=0.25, random_state=RANDOM_STATE)
     a_splitter = GroupShuffleSplit(n_splits=5, test_size=0.25, random_state=RANDOM_STATE + 7)
@@ -301,8 +342,10 @@ def run_tabular_gpu_experiments(has_cuda: bool) -> tuple[list[dict], list[dict]]
                 if m_name == "XGBoost":
                     pipe.set_params(clf__scale_pos_weight=float((y[tr_idx] == 0).sum() / (y[tr_idx] == 1).sum()))
                 inner_cv = StratifiedGroupKFold(n_splits=N_INNER_FOLDS)
+                # Use n_jobs=1 for GridSearchCV when a model runs on GPU to avoid contention
                 use_gpu = has_cuda and (
-                    m_name == "XGBoost" or (m_name == "LightGBM" and lgbm_device != "cpu")
+                    m_name in ("XGBoost", "CatBoost")
+                    or (m_name == "LightGBM" and lgbm_device != "cpu")
                 )
                 gs_jobs = 1 if use_gpu else -1
                 gs = GridSearchCV(pipe, grid, scoring="roc_auc", cv=inner_cv, n_jobs=gs_jobs, refit=True)
@@ -338,6 +381,15 @@ def run_tabular_gpu_experiments(has_cuda: bool) -> tuple[list[dict], list[dict]]
 # PART B: Lightweight PyTorch Word-Level Gaze Sequence Models (1D-CNN & BiGRU)
 # =============================================================================
 def build_word_sequences() -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Load filtered initial Ordinary Reading word-level gaze sequences.
+
+    Returns:
+      X_seq: (N_trials, MAX_LEN, 12) float32 tensor
+             Channels 0..9 = gaze measures; Channel 10 = in_critical; Channel 11 = in_distractor
+      lengths: (N_trials,) int32 actual paragraph word lengths
+      y: (N_trials,) int64 comprehension target (0/1)
+      participants: (N_trials,) participant_id strings aligned with trial_features.parquet
+    """
     usecols = [
         "participant_id", "TRIAL_INDEX", "question_preview", "practice_trial",
         "repeated_reading_trial", "is_correct", "critical_span_indices",
@@ -356,6 +408,7 @@ def build_word_sequences() -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarr
         & (df["repeated_reading_trial"] == False)
     ].sort_values(["participant_id", "TRIAL_INDEX", "IA_ID"]).reset_index(drop=True)
 
+    # Exact 0-based span masks (fixing auxiliary_span_type 1-word offset)
     def span_mask(col_name: str) -> np.ndarray:
         parsed = {}
         for s in df[col_name].dropna().unique():
@@ -396,10 +449,12 @@ def build_word_sequences() -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarr
         in_dist,
     ])
 
+    # Pack into padded (N_trials, MAX_LEN, 12) tensor
     trial_ids = df.groupby(["participant_id", "TRIAL_INDEX"], sort=False).ngroup().to_numpy()
     n_trials = int(trial_ids.max()) + 1
     assert n_trials == 9718, f"Expected 9,718 trials, got {n_trials}"
 
+    # Start indices of each trial
     change_idx = np.flatnonzero(np.diff(trial_ids)) + 1
     starts = np.concatenate([[0], change_idx])
     ends = np.concatenate([change_idx, [len(df)]])
@@ -462,11 +517,12 @@ def run_sequence_gpu_experiments(max_epochs: int = 30) -> tuple[list[dict], list
             )
 
         def forward(self, x: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
+            # x: (B, L, C) -> (B, C, L)
             xt = x.transpose(1, 2)
             h = torch.cat([self.conv3(xt), self.conv5(xt)], dim=1)
             h = self.drop(torch.relu(self.bn1(h)))
-            h = self.drop(torch.relu(self.bn2(self.conv2(h))))
-            m = mask.unsqueeze(1)
+            h = self.drop(torch.relu(self.bn2(self.conv2(h))))  # (B, H, L)
+            m = mask.unsqueeze(1)  # (B, 1, L)
             mean_pool = (h * m).sum(dim=2) / m.sum(dim=2).clamp(min=1.0)
             max_pool = h.masked_fill(m == 0, -1e9).max(dim=2).values
             return self.head(torch.cat([mean_pool, max_pool], dim=1)).squeeze(-1)
@@ -485,7 +541,7 @@ def run_sequence_gpu_experiments(max_epochs: int = 30) -> tuple[list[dict], list
             )
 
         def forward(self, x: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
-            h, _ = self.gru(x)
+            h, _ = self.gru(x)  # (B, L, 2H)
             h = self.drop(h)
             scores = self.attn(h).squeeze(-1).masked_fill(mask == 0, -1e9)
             weights = torch.softmax(scores, dim=1).unsqueeze(-1)
@@ -516,11 +572,14 @@ def run_sequence_gpu_experiments(max_epochs: int = 30) -> tuple[list[dict], list
 
             for fold_i, (tr_full, te) in enumerate(outer_cv.split(X_cfg, y, p_groups)):
                 torch.manual_seed(RANDOM_STATE + fold_i)
+
+                # Inner participant-grouped validation split (15% of train readers) for early stopping
                 inner_split = GroupShuffleSplit(n_splits=1, test_size=0.15, random_state=RANDOM_STATE + fold_i)
                 tr_rel, val_rel = next(inner_split.split(tr_full, y[tr_full], p_groups[tr_full]))
                 tr = tr_full[tr_rel]
                 val = tr_full[val_rel]
 
+                # Standardize continuous gaze channels strictly on valid tokens in `tr`
                 X_tr = X_cfg[tr].copy()
                 X_val = X_cfg[val].copy()
                 X_te = X_cfg[te].copy()
@@ -536,6 +595,7 @@ def run_sequence_gpu_experiments(max_epochs: int = 30) -> tuple[list[dict], list
                     X_val[:, :, c] = ((X_val[:, :, c] - mu) / sd) * m_val
                     X_te[:, :, c] = ((X_te[:, :, c] - mu) / sd) * m_te
 
+                # Balance classes via pos_weight = n_neg / n_pos on training fold
                 n_pos = float((y[tr] == 1).sum())
                 n_neg = float((y[tr] == 0).sum())
                 pos_weight = torch.tensor([n_neg / max(n_pos, 1.0)], dtype=torch.float32, device=device)
@@ -620,6 +680,7 @@ def run_sequence_gpu_experiments(max_epochs: int = 30) -> tuple[list[dict], list
                 flush=True,
             )
 
+    # Sequence H3 contrast: WithSpans vs ParagraphOnly
     contrasts_out: list[dict] = []
     for arch_name, _ in arch_specs:
         pa, ya = oof_store[(arch_name, "Seq_ParagraphOnly")]
@@ -651,6 +712,7 @@ def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--skip-tabular", action="store_true")
     parser.add_argument("--skip-sequence", action="store_true")
+    parser.add_argument("--include-cpu-lgbm", action="store_true")
     parser.add_argument("--epochs", type=int, default=30)
     args = parser.parse_args()
 
@@ -666,7 +728,9 @@ def main() -> None:
     all_contrasts: list[dict] = []
 
     if not args.skip_tabular:
-        r_tab, c_tab = run_tabular_gpu_experiments(has_cuda=has_cuda)
+        r_tab, c_tab = run_tabular_gpu_experiments(
+            has_cuda=has_cuda, include_cpu_lgbm=args.include_cpu_lgbm
+        )
         all_rows.extend(r_tab)
         all_contrasts.extend(c_tab)
 

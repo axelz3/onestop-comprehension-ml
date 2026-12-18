@@ -10,6 +10,7 @@ shap>=0.44
 
 # Fast GPU/multi-core tabular boosting
 xgboost>=2.0
+catboost>=1.2
 lightgbm>=4.0
 
 # PyTorch (install with CUDA on your NVIDIA PC BEFORE or AFTER this file):
